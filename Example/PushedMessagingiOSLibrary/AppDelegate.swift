@@ -194,6 +194,14 @@ class AppDelegate: UIResponder, UIApplicationDelegate, UNUserNotificationCenterD
     }
     
     private static func showWebSocketNotification(_ messageData: [String: Any], identifier: String) {
+        // The text has already been stored for the screen by now. This only decides whether
+        // to draw a banner: in background with APNs on iOS draws the APNs alert itself, and
+        // a message replayed by the socket was already shown while the app was killed.
+        guard PushedMessaging.shouldHostDisplayNotification(messageId: identifier) else {
+            print("WebSocket notification skipped: already displayed or APNs will (\(identifier))")
+            return
+        }
+
         DispatchQueue.main.async {
             UNUserNotificationCenter.current().getNotificationSettings { settings in
                 guard settings.authorizationStatus == .authorized else {

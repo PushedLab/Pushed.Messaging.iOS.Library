@@ -56,7 +56,7 @@ public class PushedMessaging: NSProxy {
         case connecting = "Connecting"
     }
     private static var pushedToken: String?
-    private static let defaultSdkVersion = "iOS Native 1.2.3"
+    private static let defaultSdkVersion = "iOS Native 1.2.4"
     private static var sdkVersion: String = defaultSdkVersion
     private static let operatingSystem = "iOS \(UIDevice.current.systemVersion)"
     
@@ -209,22 +209,56 @@ public class PushedMessaging: NSProxy {
 
     private static let maxStoredMessageIds = 1000
 
+    private static let processedMessageIdsKey = "pushedMessaging.processedMessageIds"
+
+    /// Written by a Notification Service Extension. The extension is a separate process
+    /// with its own `UserDefaults.standard`, so the App Group is the only shared ground.
+    private static let extensionProcessedMessageIdsKey = "pushedMessaging.extensionProcessedMessageIds"
+
+    private static var sharedDefaults: UserDefaults? {
+        return UserDefaults(suiteName: kPushedAppGroupIdentifier)
+    }
+
     static func isMessageProcessed(_ messageId: String) -> Bool {
-        let processed = UserDefaults.standard.array(forKey: "pushedMessaging.processedMessageIds") as? [String] ?? []
-        let already = processed.contains(messageId)
-        addLog("[Dedup] Check processed for messageId: \(messageId) → \(already)")
+        // Three stores, because a message can be recorded by either process. With the app
+        // killed only the extension runs, and what it recorded has to count — otherwise the
+        // socket replays the message on the next launch and the host shows it a second time.
+        var already = (UserDefaults.standard.array(forKey: processedMessageIdsKey) as? [String] ?? []).contains(messageId)
+        var source = "app"
+
+        if !already, let shared = sharedDefaults {
+            if (shared.array(forKey: processedMessageIdsKey) as? [String] ?? []).contains(messageId) {
+                already = true
+                source = "app group"
+            } else if (shared.array(forKey: extensionProcessedMessageIdsKey) as? [String] ?? []).contains(messageId) {
+                already = true
+                source = "extension"
+            }
+        }
+
+        addLog("[Dedup] Check processed for messageId: \(messageId) → \(already)\(already ? " (via \(source))" : "")")
         return already
     }
 
     static func markMessageProcessed(_ messageId: String) {
-        var processed = UserDefaults.standard.array(forKey: "pushedMessaging.processedMessageIds") as? [String] ?? []
-        processed.append(messageId)
-        // Keep only the most recent `maxStoredMessageIds` elements to avoid unbounded growth
-        if processed.count > maxStoredMessageIds {
-            processed = Array(processed.suffix(maxStoredMessageIds))
+        func append(to defaults: UserDefaults) -> Int {
+            var processed = defaults.array(forKey: processedMessageIdsKey) as? [String] ?? []
+            guard !processed.contains(messageId) else { return processed.count }
+            processed.append(messageId)
+            // Keep only the most recent `maxStoredMessageIds` elements to avoid unbounded growth
+            if processed.count > maxStoredMessageIds {
+                processed = Array(processed.suffix(maxStoredMessageIds))
+            }
+            defaults.set(processed, forKey: processedMessageIdsKey)
+            return processed.count
         }
-        UserDefaults.standard.set(processed, forKey: "pushedMessaging.processedMessageIds")
-        addLog("[Dedup] Stored messageId as processed: \(messageId). Total stored: \(processed.count)")
+
+        let total = append(to: .standard)
+        // Mirrored so an extension can see what the app already handled.
+        if let shared = sharedDefaults {
+            _ = append(to: shared)
+        }
+        addLog("[Dedup] Stored messageId as processed: \(messageId). Total stored: \(total)")
     }
 
     /// Set to true if you have a Notification Service Extension that handles message confirmation
@@ -249,6 +283,60 @@ public class PushedMessaging: NSProxy {
         return apnsService?.isEnabled ?? false
     }
 
+    // MARK: - Who draws the notification
+
+    /// False when APNs is going to draw the banner itself.
+    ///
+    /// With the app backgrounded iOS presents the APNs alert on its own — `willPresent` is
+    /// not called and nothing in the app can suppress it. A notification the host schedules
+    /// from the same message then shows up as a second banner; removing it afterwards only
+    /// clears Notification Center, the banner has already been displayed.
+    ///
+    /// A host that draws its own notification out of `onWebSocketMessageReceived` must
+    /// check this before scheduling. The SDK applies the same rule to the notifications it
+    /// draws itself.
+    public static var shouldHostDisplayWebSocketNotification: Bool {
+        return !(isAPNSEnabled && isAppInBackground)
+    }
+
+    /// The same rule plus "this exact message has already been shown" — over APNs, or by a
+    /// Notification Service Extension while the app was killed. Prefer this overload: the
+    /// payload of an already shown message still reaches the host, and only this tells the
+    /// host that drawing it again would be a duplicate.
+    public static func shouldHostDisplayNotification(messageId: String) -> Bool {
+        guard !isMessageProcessed(messageId) else { return false }
+        return shouldHostDisplayWebSocketNotification
+    }
+
+    /// `UIApplication.shared.applicationState` may only be read from the main thread, and
+    /// the WebSocket callbacks do not run there — hence the cached copy.
+    static var isAppInBackground: Bool {
+        if Thread.isMainThread {
+            cachedAppInBackground = UIApplication.shared.applicationState == .background
+        }
+        return cachedAppInBackground
+    }
+
+    private static var cachedAppInBackground = false
+    private static var appStateObserversInstalled = false
+
+    private static func installAppStateObservers() {
+        guard !appStateObserversInstalled else { return }
+        appStateObserversInstalled = true
+
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { _ in cachedAppInBackground = true }
+
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { _ in cachedAppInBackground = false }
+    }
+
     // MARK: - VoIP
 
     public static var isVoipEnabled: Bool {
@@ -259,6 +347,11 @@ public class PushedMessaging: NSProxy {
     public static var voipToken: String? {
         return voipService?.lastVoipToken
     }
+
+    /// Fired when PushKit issues the voip token. It is never available right after
+    /// enableVoip returns — iOS delivers it asynchronously, and on a first launch that
+    /// takes a moment, so a host that needs to show or forward it has to wait for this.
+    public static var onVoipTokenReceived: ((String) -> Void)?
 
     /// Fired when a voip push arrives and the system call screen is already on screen.
     public static var onIncomingCall: ((PushedCall) -> Void)?
@@ -286,10 +379,171 @@ public class PushedMessaging: NSProxy {
         voipService?.disable()
     }
 
+    // MARK: - Slots
+
+    private static let slotsDefaultsKey = "pushedMessaging.slots"
+
+    /// Slots asked for before the APNS token existed. Registered once it arrives.
+    private static var pendingSlots: [String] = []
+    private static let pendingSlotsLock = NSLock()
+
+    /// Fired when a slot gets its client token, including deferred registrations that
+    /// complete long after `addSlot` returned.
+    public static var onSlotTokenReceived: ((String, String) -> Void)?
+
+    private static func rememberPendingSlot(_ slotId: String) {
+        pendingSlotsLock.lock()
+        defer { pendingSlotsLock.unlock() }
+        guard !pendingSlots.contains(slotId) else { return }
+        pendingSlots.append(slotId)
+    }
+
+    private static func flushPendingSlots() {
+        pendingSlotsLock.lock()
+        let waiting = pendingSlots
+        pendingSlots = []
+        pendingSlotsLock.unlock()
+
+        guard !waiting.isEmpty else { return }
+        addLog("[Slots] APNS token available — registering deferred slots: \(waiting.joined(separator: ", "))")
+        for slot in waiting {
+            addSlot(slot) { _ in }
+        }
+    }
+
+    /// Slots registered in addition to the default one.
+    public static var slots: [String] {
+        return UserDefaults.standard.stringArray(forKey: slotsDefaultsKey) ?? []
+    }
+
+    private static func rememberSlot(_ slotId: String) {
+        var current = slots
+        guard !current.contains(slotId) else { return }
+        current.append(slotId)
+        UserDefaults.standard.set(current, forKey: slotsDefaultsKey)
+    }
+
+    private static func forgetSlot(_ slotId: String) {
+        UserDefaults.standard.set(slots.filter { $0 != slotId }, forKey: slotsDefaultsKey)
+    }
+
+    /// slotId -> client token for every slot that has one, default slot included.
+    public static func slotTokens() -> [String: String] {
+        var result: [String: String] = [:]
+        if let token = clientToken ?? getSecToken(), !token.isEmpty {
+            result[defaultSlot] = token
+        }
+        for slot in slots {
+            if let token = getSecToken(slot: slot), !token.isEmpty {
+                result[slot] = token
+            }
+        }
+        return result
+    }
+
+    /// Registers an independent client token for the slot, carrying the same device APNS
+    /// token. A client token belongs to whichever application publishes into it first, so
+    /// a second contour needs a token of its own.
+    ///
+    /// No extra socket is opened: a backgrounded iOS app cannot hold one, so delivery for
+    /// every slot rides APNS. What matters here is a separate registration.
+    public static func addSlot(_ slotId: String, completion: @escaping (String?) -> Void) {
+        guard !slotId.isEmpty else {
+            addLog("[Slots] The default slot cannot be registered as a named one")
+            completion(nil)
+            return
+        }
+
+        var parameters: [String: Any] = [
+            "clientToken": getSecToken(slot: slotId) ?? "",
+            "platform": "ios",
+            "operatingSystem": operatingSystem,
+            "sdkVersion": sdkVersion,
+            "mobileDeviceName": Device.current.description,
+        ]
+
+        // Registering with an empty deviceSettings claims the slot has no transports at
+        // all, which is worse than not registering: the slot ends up reachable by nothing
+        // and nothing ever revisits it. Wait for the APNS token instead.
+        guard apnsService?.isEnabled ?? false,
+              let apnsToken = apnsService?.lastApnsToken,
+              !apnsToken.isEmpty else {
+            addLog("[Slots] \(slotId): no APNS token yet — registration deferred")
+            rememberPendingSlot(slotId)
+            completion(nil)
+            return
+        }
+        parameters["deviceSettings"] = [["deviceToken": apnsToken, "transportKind": "Apns"]]
+
+        guard let url = URL(string: "https://\(endpoints.tokensHost)/v2/tokens"),
+              let body = try? JSONSerialization.data(withJSONObject: parameters) else {
+            addLog("[Slots] \(slotId): cannot build the request")
+            completion(nil)
+            return
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.addValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.addValue("application/json", forHTTPHeaderField: "Accept")
+        request.httpBody = body
+        addLog("[Slots] \(slotId): registering at \(endpoints.tokensHost)")
+
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            if let error = error {
+                addLog("[Slots] \(slotId): request error: \(error.localizedDescription)")
+                completion(nil)
+                return
+            }
+            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200...299).contains(statusCode),
+                  let data = data,
+                  let parsed = try? JSONSerialization.jsonObject(with: data),
+                  let json = parsed as? [String: Any],
+                  let model = json["model"] as? [String: Any],
+                  let token = model["clientToken"] as? String,
+                  !token.isEmpty else {
+                let text = data.flatMap { String(data: $0, encoding: .utf8) } ?? "(no body)"
+                addLog("[Slots] \(slotId): registration failed, status=\(statusCode) body=\(text.prefix(300))")
+                completion(nil)
+                return
+            }
+            _ = saveSecToken(token, slot: slotId)
+            rememberSlot(slotId)
+            addLog("[Slots] \(slotId): token \(token.prefix(8))…")
+            onSlotTokenReceived?(slotId, token)
+            completion(token)
+        }.resume()
+    }
+
+    /// Drops the slot and its token.
+    public static func removeSlot(_ slotId: String) {
+        guard !slotId.isEmpty else { return }
+        deleteSecToken(slot: slotId)
+        forgetSlot(slotId)
+        addLog("[Slots] \(slotId): removed")
+    }
+
     public static var onWebSocketStatusChange: ((PushedServiceStatus) -> Void)?
     
     /// WebSocket message received callback - return true if message was handled
     public static var onWebSocketMessageReceived: ((String) -> Bool)?
+
+    // MARK: - Hosts that do not own the AppDelegate
+    //
+    // React Native and friends cannot add methods to the app's delegate, and the delegate
+    // proxy was written assuming the host can. Everything below is opt-in and inert by
+    // default, so existing integrations behave exactly as before.
+
+    /// Resolve the proxied AppDelegate methods through implementations captured at swizzle
+    /// time instead of looking them up at call time. The lookup resolves to the proxy
+    /// itself, which makes it call into itself without end.
+    public static var hostOwnsAppDelegate: Bool = true
+
+    /// Fired for every APNS message the SDK considers new. Hosts that are not the
+    /// AppDelegate never see the forwarded call and would otherwise get nothing.
+    public static var onApnsMessageReceived: (([AnyHashable: Any]) -> Void)?
+
     
     public static var isWebSocketAvailable: Bool {
         if #available(iOS 13.0, *) {
@@ -310,6 +564,15 @@ public class PushedMessaging: NSProxy {
     ///Returns the service log(debug only)
     public static func getLog() -> String {
         return UserDefaults.standard.string(forKey: "pushedMessaging.pushedLog") ?? ""
+    }
+
+    private static func deleteSecToken(slot slotId: String) {
+        var query: [CFString: Any] = [kSecClass: kSecClassGenericPassword]
+        query[kSecAttrAccount] = slotAccount(slotId)
+        query[kSecAttrService] = "pushed_messaging_service"
+        query[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlock
+        query[kSecAttrSynchronizable] = false
+        SecItemDelete(query as CFDictionary)
     }
 
     /// Clear Pushed token for testing purposes
@@ -399,15 +662,24 @@ public class PushedMessaging: NSProxy {
 
     }
 
-    private static func saveSecToken(_ token:String)->Bool{
-        addLog("🔍 DEBUG: Save sec token")
+    /// A slot is one independent registration: its own client token under the same
+    /// device APNs token. The default slot keeps the historical Keychain account name,
+    /// so installs that never add a slot are untouched.
+    static let defaultSlot = ""
+
+    private static func slotAccount(_ slotId: String) -> String {
+        return slotId.isEmpty ? "pushed_token" : "pushed_token_\(slotId)"
+    }
+
+    private static func saveSecToken(_ token:String, slot slotId: String = defaultSlot)->Bool{
+        addLog("🔍 DEBUG: Save sec token (slot: \(slotId.isEmpty ? "default" : slotId))")
         var secToken=aesEncrypty("encrypted:\(token)", key: mainKey, ivkey: "xjPamAwc7QLYQkhm", operation: kCCEncrypt)
         if secToken==nil {
             addLog("🔍 DEBUG: nil token")
            secToken=token
         }
         var query: [CFString: Any] = [kSecClass: kSecClassGenericPassword]
-        query[kSecAttrAccount] = "pushed_token"
+        query[kSecAttrAccount] = slotAccount(slotId)
         query[kSecAttrService] = "pushed_messaging_service"
         query[kSecReturnData] = false
         query[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlock
@@ -423,10 +695,10 @@ public class PushedMessaging: NSProxy {
         
     }
     
-    private static func getSecToken()->String?{
-        addLog("🔍 DEBUG: Get sec token")
+    private static func getSecToken(slot slotId: String = defaultSlot)->String?{
+        addLog("🔍 DEBUG: Get sec token (slot: \(slotId.isEmpty ? "default" : slotId))")
         var query: [CFString: Any] = [kSecClass: kSecClassGenericPassword]
-        query[kSecAttrAccount] = "pushed_token"
+        query[kSecAttrAccount] = slotAccount(slotId)
         query[kSecAttrService] = "pushed_messaging_service"
         query[kSecReturnData] = true
         query[kSecAttrAccessible] = kSecAttrAccessibleAfterFirstUnlock
@@ -444,7 +716,9 @@ public class PushedMessaging: NSProxy {
             return secToken!.replacingOccurrences(of: "encrypted:", with: "")
         }
         addLog("🔍 DEBUG: token not encrypted")
-        saveSecToken(token!)
+        // Re-encrypt in place. Without the slot this wrote a slot's token into the
+        // default slot and silently replaced it.
+        _ = saveSecToken(token!, slot: slotId)
         return token
     }
 
@@ -519,7 +793,16 @@ public class PushedMessaging: NSProxy {
             }
         }
 
-        parameters["deviceSettings"] = deviceSettings
+        // An empty list is not "nothing to update", it states the token has no transports
+        // at all and drops the stored APNS route — so a refresh that runs before the APNS
+        // token arrives used to silently unsubscribe the device until the next good one.
+        // Omitting the key leaves the server's copy alone, which is what the Android SDK
+        // already does (PushedService.kt: `if (deviceSettings.length() > 0)`).
+        if deviceSettings.isEmpty {
+            addLog("Nothing to report in deviceSettings — omitting the key to keep the stored route")
+        } else {
+            parameters["deviceSettings"] = deviceSettings
+        }
         
             parameters["operatingSystem"] = operatingSystem
 
@@ -635,6 +918,12 @@ public class PushedMessaging: NSProxy {
                         sharedDefaults.set(sdkVersion, forKey: "pushedMessaging.sdkVersion")
                         sharedDefaults.set(operatingSystem, forKey: "pushedMessaging.operatingSystem")
                         sharedDefaults.set(false, forKey: "pushedMessaging.alertsNeedUpdate")
+                        // A Notification Service Extension needs both to confirm delivery,
+                        // and it can reach neither on its own: the Keychain item belongs to
+                        // the app's access group and holds the token encrypted, and the
+                        // environment is only known to the app.
+                        sharedDefaults.set(tokenToPersist, forKey: "pushedMessaging.clientToken")
+                        sharedDefaults.set(endpoints.pubHost, forKey: "pushedMessaging.pubHost")
                         sharedDefaults.synchronize()
                         addLog("Token refresh data saved to App Group: \(kPushedAppGroupIdentifier)")
                     }
@@ -811,7 +1100,12 @@ public class PushedMessaging: NSProxy {
         task.resume()
     }
 
+    /// Called from a Notification Service Extension. The banner is already on screen at
+    /// this point, so the message is recorded as processed — with the app killed this is
+    /// the only record there is, and without it the socket replays the message on the next
+    /// launch and the host draws it again.
     public static func confirmDelivery(messageId: String, mfTraceId: String = "") {
+        markMessageProcessed(messageId)
         let clientToken = clientToken ?? getSecToken() ?? ""
         addLog("🔍 DEBUG: confirmDelivery using clientToken: \(clientToken.prefix(8))… (length: \(clientToken.count))")
         let loginString = String(format: "%@:%@", clientToken, messageId).data(using: String.Encoding.utf8)!.base64EncodedString()
@@ -866,6 +1160,7 @@ public class PushedMessaging: NSProxy {
                              useVoip: Bool = false,
                              voipCallerName: String = "Pushed") {
         addLog("Start setup")
+        installAppStateObservers()
         currentEnvironment = environment
         
         // Set SDK version - use provided or default
@@ -920,6 +1215,7 @@ public class PushedMessaging: NSProxy {
             let appId = resolvedPluginApplicationIdForTokenRefresh(source: "APNS.onTokenReceived")
             addLog("🔍 DEBUG: [applicationId fix] APNS.onTokenReceived -> refreshPushedToken willUseApplicationId=\(appId != nil)")
             refreshPushedToken(in: appDel, apnsToken: token, applicationId: appId)
+            flushPendingSlots()
         }
         
         apnsService?.onNotificationReceived = { application, userInfo, completionHandler in
@@ -942,13 +1238,18 @@ public class PushedMessaging: NSProxy {
             return isMessageProcessed(messageId)
         }
 
+        apnsService?.onMessageForHost = { userInfo in
+            onApnsMessageReceived?(userInfo)
+        }
+
         // Setup VoIP callbacks
         voipService = VoipService(logger: addLog)
 
-        voipService?.onTokenReceived = { _ in
+        voipService?.onTokenReceived = { voipToken in
             let appId = resolvedPluginApplicationIdForTokenRefresh(source: "Voip.onTokenReceived")
             let currentApns = (apnsService?.isEnabled ?? false) ? apnsService?.lastApnsToken : nil
             refreshPushedToken(in: appDel, apnsToken: currentApns, applicationId: appId)
+            onVoipTokenReceived?(voipToken)
         }
 
         voipService?.onIncomingCall = { call in
@@ -984,8 +1285,12 @@ public class PushedMessaging: NSProxy {
         if useAPNS {
             // Enable APNS and setup proxy
             apnsService?.enable()
-            appDelegateProxy = AppDelegateProxy(apnsService: apnsService!, logger: addLog)
-            appDelegateProxy?.setupProxy(for: appDel)
+            if hostOwnsAppDelegate || appDelegateProxy == nil {
+                appDelegateProxy = AppDelegateProxy(apnsService: apnsService!, logger: addLog)
+                appDelegateProxy?.setupProxy(for: appDel)
+            } else {
+                addLog("AppDelegate proxy already installed — not swizzling again")
+            }
             addLog("APNS registration enabled - registering for remote notifications")
         } else {
             // Disable APNS
@@ -1201,13 +1506,18 @@ public class PushedMessaging: NSProxy {
 
     private static func redirectMessage(_ application: UIApplication, in object: AnyObject, userInfo: [AnyHashable : Any], fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void){
         let methodSelector = #selector(UIApplicationDelegate.application(_:didReceiveRemoteNotification:fetchCompletionHandler:))
-        guard let method = class_getInstanceMethod(type(of: object), methodSelector) else {
+        let implementation: IMP?
+        if hostOwnsAppDelegate {
+            implementation = class_getInstanceMethod(type(of: object), methodSelector).map(method_getImplementation)
+        } else {
+            implementation = AppDelegateOriginals.implementation(for: methodSelector)
+        }
+        guard let implementation = implementation else {
             addLog("No original implementation didReceiveRemoteNotification method. Skipping...")
             completionHandler(.noData)
             return
         }
-        let implementationPointer = NSValue(pointer: UnsafePointer(method_getImplementation(method)))
-        let originalImplementation = unsafeBitCast(implementationPointer.pointerValue, to: ApplicationRemoteNotification.self)
+        let originalImplementation = unsafeBitCast(implementation, to: ApplicationRemoteNotification.self)
         originalImplementation(object, methodSelector, application, userInfo,completionHandler)
     }
  
@@ -1227,12 +1537,17 @@ public class PushedMessaging: NSProxy {
         
         // Call original implementation if exists
         let methodSelector = #selector(UIApplicationDelegate.application(_:didRegisterForRemoteNotificationsWithDeviceToken:))
-        guard let method = class_getInstanceMethod(type(of: self), methodSelector) else {
+        let implementation: IMP?
+        if PushedMessaging.hostOwnsAppDelegate {
+            implementation = class_getInstanceMethod(type(of: self), methodSelector).map(method_getImplementation)
+        } else {
+            implementation = AppDelegateOriginals.implementation(for: methodSelector)
+        }
+        guard let implementation = implementation else {
             PushedMessaging.addLog("No original implementation for didRegisterForRemoteNotificationsWithDeviceToken method. Skipping...")
             return
         }
-        let implementationPointer = NSValue(pointer: UnsafePointer(method_getImplementation(method)))
-        let originalImplementation = unsafeBitCast(implementationPointer.pointerValue, to: ApplicationApnsToken.self)
+        let originalImplementation = unsafeBitCast(implementation, to: ApplicationApnsToken.self)
         originalImplementation(self, methodSelector, application, deviceToken)
     }
     
@@ -1270,6 +1585,13 @@ public class PushedMessaging: NSProxy {
     @available(iOS 13.0, *)
     private static func scheduleBGProcessing() {
         guard bgTasksEnabled else { return }
+        // Submitting a permitted identifier with no launch handler raises an ObjC
+        // exception, which `catch` below cannot see — it kills the host app. Hosts that
+        // never call registerBackgroundTaskHandlersAtLaunch must simply get no BG tasks.
+        guard didRegisterBackgroundTaskHandlers else {
+            addLog("BGTask not scheduled: no launch handler registered. Call PushedMessaging.registerBackgroundTaskHandlersAtLaunch() from application(_:didFinishLaunchingWithOptions:) before it returns.")
+            return
+        }
         let request = BGProcessingTaskRequest(identifier: bgProcessingIdentifier)
         // Require network to allow WebSocket connection
         request.requiresNetworkConnectivity = true
@@ -1287,6 +1609,13 @@ public class PushedMessaging: NSProxy {
     @available(iOS 13.0, *)
     private static func scheduleBGAppRefresh() {
         guard bgTasksEnabled else { return }
+        // Submitting a permitted identifier with no launch handler raises an ObjC
+        // exception, which `catch` below cannot see — it kills the host app. Hosts that
+        // never call registerBackgroundTaskHandlersAtLaunch must simply get no BG tasks.
+        guard didRegisterBackgroundTaskHandlers else {
+            addLog("BGTask not scheduled: no launch handler registered. Call PushedMessaging.registerBackgroundTaskHandlersAtLaunch() from application(_:didFinishLaunchingWithOptions:) before it returns.")
+            return
+        }
         let request = BGAppRefreshTaskRequest(identifier: bgRefreshIdentifier)
         // Ask iOS to run no earlier than 15 minutes from now (minimum interval is system controlled)
         request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)

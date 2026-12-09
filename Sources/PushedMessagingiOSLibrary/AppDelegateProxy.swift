@@ -6,6 +6,29 @@ private typealias ApplicationApnsToken = @convention(c) (Any, Selector, UIApplic
 private typealias ApplicationRemoteNotification = @convention(c) (Any, Selector, UIApplication, [AnyHashable : Any], @escaping (UIBackgroundFetchResult) -> Void) -> Void
 private typealias ApplicationPerformFetch = @convention(c) (Any, Selector, UIApplication, @escaping (UIBackgroundFetchResult) -> Void) -> Void
 
+/// Implementations the host AppDelegate had before swizzling.
+///
+/// Captured here, at swizzle time: afterwards the delegate's class is the generated
+/// subclass that already carries the proxy, so looking the "original" up by selector
+/// finds the proxy itself. Only read when `hostOwnsAppDelegate` is on — every existing
+/// integration keeps the historical lookup.
+enum AppDelegateOriginals {
+    private static var implementations: [String: IMP] = [:]
+
+    static func capture(_ selector: Selector, from originalClass: AnyClass) {
+        let key = NSStringFromSelector(selector)
+        // The first capture is the real original; a second setup would swizzle a class
+        // that already carries the proxy.
+        guard implementations[key] == nil else { return }
+        guard let method = class_getInstanceMethod(originalClass, selector) else { return }
+        implementations[key] = method_getImplementation(method)
+    }
+
+    static func implementation(for selector: Selector) -> IMP? {
+        return implementations[NSStringFromSelector(selector)]
+    }
+}
+
 /// Handles AppDelegate method swizzling for APNS integration
 class AppDelegateProxy: NSObject {
     
@@ -96,6 +119,7 @@ class AppDelegateProxy: NSObject {
         fromSelector sourceSelector: Selector,
         withOriginalClass originalClass: AnyClass)
     {
+        AppDelegateOriginals.capture(destinationSelector, from: originalClass)
         addInstanceMethod(
             toClass: destinationClass,
             toSelector: destinationSelector,

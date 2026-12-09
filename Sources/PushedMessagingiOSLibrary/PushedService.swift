@@ -76,7 +76,14 @@ public class PushedService {
             return
         }
         
-        if webSocketClient != nil {
+        // Tearing a live socket down and rebuilding it costs the whole handshake, and a
+        // repeated init used to do exactly that several times in a row — the connection
+        // never lived long enough to carry a message.
+        if let existing = webSocketClient {
+            if existing.token == token, existing.status == .connected || existing.status == .connecting {
+                addLog("WebSocket already \(existing.status.rawValue.lowercased()) with the same token — keeping it")
+                return
+            }
             addLog("WebSocket client already exists, stopping previous connection")
             stopConnection()
         }
@@ -296,7 +303,7 @@ private extension PushedService {
     class WebSocketClient: NSObject, WebSocketDelegate {
         
         private var socket: WebSocket?
-        private var token: String
+        private(set) var token: String
         private var lastMessageId: String?
         private let addLog: (String) -> Void
         
@@ -441,9 +448,13 @@ private extension PushedService {
                 return
             }
             
-            // Deduplication against previously received APNs notifications
+            // Already shown — over APNs, or by the extension while the app was killed and
+            // the socket is replaying it now. The payload still goes to the host: it may
+            // need to store the message or refresh its UI. Only the display is suppressed,
+            // which the host learns from shouldHostDisplayNotification(messageId:).
             if PushedMessaging.isMessageProcessed(messageId) {
-                addWSLog("Duplicate message already processed via APNs. Ignoring WebSocket push (messageId: \(messageId))")
+                addWSLog("Duplicate message already shown (APNs or extension) — delivering the payload to the host without display: \(messageId)")
+                _ = onMessageReceived?(messageString)
                 return
             }
             
@@ -464,6 +475,9 @@ private extension PushedService {
 
             if handled {
                 addWSLog("Message handled by custom handler.")
+                if !PushedMessaging.shouldHostDisplayWebSocketNotification {
+                    addWSLog("App is in background and APNs is enabled — the host must not draw its own notification for \(messageId), APNs will. Check PushedMessaging.shouldHostDisplayWebSocketNotification.")
+                }
                 acknowledgeWebSocketDelivery()
             } else {
                 // ALWAYS confirm delivery via WebSocket immediately, just like Android does
@@ -474,8 +488,9 @@ private extension PushedService {
                 
                 // Suppress any local notifications if the app is not in background
                 let isAPNSEnabled = PushedMessaging.isAPNSEnabled
-                let appState = UIApplication.shared.applicationState
-                if appState != .background {
+                // Read through the SDK: this runs off the main thread, where
+                // UIApplication.shared.applicationState must not be touched.
+                if !PushedMessaging.isAppInBackground {
                     addWSLog("App is in foreground, suppressing WebSocket notification for message: \(messageId)")
                     acknowledgeWebSocketDelivery()
                 } else if !isAPNSEnabled {

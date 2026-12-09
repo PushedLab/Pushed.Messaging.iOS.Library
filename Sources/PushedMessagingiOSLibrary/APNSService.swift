@@ -18,6 +18,9 @@ public class APNSService {
     var markMessageAsProcessed: ((String) -> Void)?
     var confirmMessageAction: ((String, String) -> Void)?
     var isMessageProcessed: ((String) -> Bool)?
+    /// A message the SDK considers new. Duplicates already delivered over WebSocket never
+    /// reach it. Nil unless the host asked for it, so the usual path is unchanged.
+    var onMessageForHost: (([AnyHashable: Any]) -> Void)?
 
     /// The App Group copy is authoritative — the extension writes it too.
     public var isEnabled: Bool {
@@ -165,6 +168,8 @@ public class APNSService {
             
             markMessageAsProcessed?(messageId)
             addLog("[Dedup] messageId \(messageId) marked as processed from APNs path")
+
+            onMessageForHost?(message)
             
             let alertBody = (userInfo["aps"] as? [AnyHashable: Any])?["alert"]
             let alerts = UserDefaults.standard.bool(forKey: "pushedMessaging.alertEnabled")
